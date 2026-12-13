@@ -11,9 +11,12 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -37,13 +40,26 @@ struct ServerState {
     std::atomic<bool> running{false};
     std::atomic<int>  boundPort{0};
     SOCKET            listenSock = INVALID_SOCKET;
-    std::thread       acceptThread;
     bool              wsaInited = false;
+
+    // —— 客户端线程池 ——
+    // 以前每个连接丢一个 detach 线程：线程数不受控，退出时线程可能还停在 DLL 代码里，
+    // .asi 一卸载就可能崩。现在改成固定数量的 worker + 等待队列，退出时统一收拢。
+    static constexpr int kWorkers = 8;
+
+    std::mutex               mu;
+    std::condition_variable  cv;
+    std::deque<SOCKET>       pending;    // 等待处理的连接
+    std::vector<SOCKET>      active;     // 正在处理中的连接（停服时用来打断 recv）
+    bool                     stopWorkers = false;
+    std::atomic<int>         liveThreads{0};   // accept 线程 + worker 线程的存活计数
 };
 
 ServerState& WS() {
-    static ServerState s;
-    return s;
+    // 故意泄漏：进程退出时静态析构会和还在跑的 worker 线程打架，
+    // 让操作系统回收即可，也避免 DllMain 里出现 std::terminate。
+    static ServerState* s = new ServerState();
+    return *s;
 }
 
 std::string urlDecode(const std::string& s) {
@@ -120,6 +136,7 @@ void sendResponse(SOCKET sock, int code, const char* statusText, const char* con
 json trackToJson(const Track& t) {
     return json{
         {"id", t.id},
+        {"sid", t.sid},
         {"title", t.title},
         {"artist", t.artist},
         {"album", t.album},
@@ -171,20 +188,44 @@ int WebServer::start(int preferredPort) {
     ws.listenSock = s;
     ws.boundPort.store(chosenPort);
     ws.running.store(true);
+    ws.stopWorkers = false;
     RadioEngine::instance().setActiveWebPort(chosenPort);
     RadioEngine::instance().log("Web console started at http://127.0.0.1:" + std::to_string(chosenPort));
-    ws.acceptThread = std::thread([this]() { this->acceptLoop(); });
+
+    // worker 线程：固定 8 个，谁空谁接手连接
+    for (int i = 0; i < ServerState::kWorkers; ++i) {
+        ws.liveThreads.fetch_add(1);
+        std::thread([this]() { this->workerLoop(); }).detach();
+    }
+    // accept 线程
+    ws.liveThreads.fetch_add(1);
+    std::thread([this]() { this->acceptLoop(); }).detach();
     return chosenPort;
 }
 
 void WebServer::stop() {
     auto& ws = WS();
     if (!ws.running.exchange(false)) return;
+
+    // 1) 让 worker 收工，并把正在 recv 的连接打断（shutdown 不会真的关掉句柄）
+    {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        ws.stopWorkers = true;
+        for (SOCKET c : ws.pending) closesocket(c);
+        ws.pending.clear();
+        for (SOCKET c : ws.active) shutdown(c, SD_BOTH);
+    }
+    ws.cv.notify_all();
+
+    // 2) 等线程自己退出来。stop() 会在 DllMain 里被调用，join 有死锁风险，
+    //    这里只做有上限的等待，超时也只能像以前那样放它走。
+    for (int i = 0; i < 200 && ws.liveThreads.load() > 0; ++i) Sleep(10);
+
+    // 3) 线程都退了再收监听套接字和 WSA
     if (ws.listenSock != INVALID_SOCKET) {
         closesocket(ws.listenSock);
         ws.listenSock = INVALID_SOCKET;
     }
-    if (ws.acceptThread.joinable()) ws.acceptThread.join();
     if (ws.wsaInited) {
         WSACleanup();
         ws.wsaInited = false;
@@ -199,16 +240,60 @@ int WebServer::port() const {
 void WebServer::acceptLoop() {
     auto& ws = WS();
     while (ws.running.load()) {
+        // 用带超时的 select 等连接，这样 stop() 一置位就能立刻收工，
+        // 不用依赖「关掉监听套接字把 accept 唤醒」这种不确定的行为。
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ws.listenSock, &rfds);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
+        if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+
         sockaddr_in cli{};
         int cliLen = sizeof(cli);
         SOCKET c = accept(ws.listenSock, reinterpret_cast<sockaddr*>(&cli), &cliLen);
         if (c == INVALID_SOCKET) {
-            if (!ws.running.load()) break;
             Sleep(20);
             continue;
         }
-        std::thread([this, c]() { this->handleClient(static_cast<uintptr_t>(c)); }).detach();
+        {
+            std::lock_guard<std::mutex> lk(ws.mu);
+            if (ws.stopWorkers) { closesocket(c); break; }
+            ws.pending.push_back(c);
+        }
+        ws.cv.notify_one();
     }
+    ws.liveThreads.fetch_sub(1);
+}
+
+void WebServer::workerLoop() {
+    auto& ws = WS();
+    for (;;) {
+        SOCKET c = INVALID_SOCKET;
+        {
+            std::unique_lock<std::mutex> lk(ws.mu);
+            ws.cv.wait(lk, [&ws]() { return ws.stopWorkers || !ws.pending.empty(); });
+            if (ws.pending.empty()) {
+                if (ws.stopWorkers) break;
+                continue;
+            }
+            c = ws.pending.front();
+            ws.pending.pop_front();
+            ws.active.push_back(c);
+        }
+        if (c == INVALID_SOCKET) continue;
+
+        this->handleClient(static_cast<uintptr_t>(c));
+
+        std::lock_guard<std::mutex> lk(ws.mu);
+        for (size_t i = 0; i < ws.active.size(); ++i) {
+            if (ws.active[i] == c) { ws.active.erase(ws.active.begin() + static_cast<long>(i)); break; }
+        }
+        // 从 active 里摘掉之后再关，停服时的 shutdown 就不会打到已关闭的句柄上
+        closesocket(c);
+    }
+    ws.liveThreads.fetch_sub(1);
 }
 
 void WebServer::handleClient(uintptr_t rawSock) {
@@ -242,7 +327,7 @@ void WebServer::handleClient(uintptr_t rawSock) {
     }
 
     if (headerEnd == std::string::npos) {
-        closesocket(sock);
+        // 套接字由 worker 线程统一关闭，这里不关，免得和停服时的 shutdown 抢同一个句柄
         return;
     }
 
@@ -273,8 +358,27 @@ void WebServer::handleClient(uintptr_t rawSock) {
     } else if (method == "GET" && path == "/api/qr/create") {
         std::string key, url, err;
         bool ok = eng.qrCreate(key, url, err);
-        json j = {{"ok", ok}, {"key", key}, {"url", url}, {"error", err}};
+        // image=true 表示二维码由服务端直接给图（QQ），前端改用 /api/qr/png
+        json j = {{"ok", ok}, {"key", key}, {"url", url}, {"image", eng.qrUsesImage()}, {"error", err}};
         sendResponse(sock, 200, "OK", "application/json; charset=utf-8", j.dump());
+    } else if (method == "GET" && path == "/api/qr/png") {
+        std::string key = queryParam(query, "key");
+        std::string png, err;
+        if (!eng.qrImage(key, png, err)) {
+            sendResponse(sock, 503, "Service Unavailable", "text/plain; charset=utf-8",
+                         err.empty() ? "二维码不可用" : err);
+        } else {
+            sendResponse(sock, 200, "OK", "image/png", png);
+        }
+    } else if (method == "POST" && path == "/api/provider") {
+        try {
+            auto jb = json::parse(body);
+            int p = jb.value("provider", 0);
+            eng.setProvider(p);
+            sendResponse(sock, 200, "OK", "application/json; charset=utf-8", R"({"ok":true})");
+        } catch (...) {
+            sendResponse(sock, 400, "Bad Request", "application/json; charset=utf-8", R"({"ok":false})");
+        }
     } else if (method == "GET" && path == "/api/qr/check") {
         std::string key = queryParam(query, "key");
         QrCheckResult r = eng.qrCheck(key);
@@ -295,6 +399,13 @@ void WebServer::handleClient(uintptr_t rawSock) {
     } else if (method == "GET" && path == "/api/state") {
         Snapshot s = eng.getSnapshot();
         json j = {
+            {"version", radio::kVersionTag},
+            {"versionTag", radio::kVersionTag},
+            {"fork", radio::kForkTag},
+            {"forkLabel", radio::kForkLabel},
+            {"maintainer", radio::kMaintainer},
+            {"provider", s.config.provider},
+            {"qrImage", eng.qrUsesImage()},
             {"playing", s.playing},
             {"paused", s.paused},
             {"loading", s.loading},
@@ -308,7 +419,15 @@ void WebServer::handleClient(uintptr_t rawSock) {
             {"durMs", s.durMs},
             {"statusHint", s.statusHint},
             {"inCar", s.inCar},
+            {"userPaused", s.userPaused},
+            {"hasLyric", s.hasLyric},
+            {"lyricLoading", s.lyricLoading},
+            {"lyricPrev", s.lyricPrev},
+            {"lyricCur", s.lyricCur},
+            {"lyricNext", s.lyricNext},
+            {"lyricTrCur", s.lyricTrCur},
             {"gameRadioText", s.gameRadioText},
+            {"gameRadioIndex", s.gameRadioIndex},
             {"activeWebPort", s.activeWebPort},
             {"account", {
                 {"loggedIn", s.account.loggedIn},
@@ -325,9 +444,26 @@ void WebServer::handleClient(uintptr_t rawSock) {
                 {"volume", s.config.volume},
                 {"pauseOnExit", s.config.pauseOnExit},
                 {"padMode", s.config.padMode},
+                {"padMenuMod", s.config.padMenuMod},
+                {"padMenuKey", s.config.padMenuKey},
                 {"cardMode", s.config.cardMode},
                 {"cardPos", s.config.cardPos},
                 {"cardSize", s.config.cardSize},
+                {"lyricMode", s.config.lyricMode},
+                {"lyricAlignCard", s.config.lyricAlignCard},
+                {"lyricAlignPanel", s.config.lyricAlignPanel},
+                {"lyricFontSizeCard", s.config.lyricFontSizeCard},
+                {"lyricFontSizePanel", s.config.lyricFontSizePanel},
+                {"lyricCardPos", s.config.lyricCardPos},
+                {"lyricTranslate", s.config.lyricTranslate},
+                {"lyricPos", s.config.lyricPos},
+                {"lyricSize", s.config.lyricSize},
+                {"hideInCutscene", s.config.hideInCutscene},
+                {"hideWhenPaused", s.config.hideWhenPaused},
+                {"hkMenuVk", s.config.hkMenuVk}, {"hkMenuMod", s.config.hkMenuMod},
+                {"hkPlayVk", s.config.hkPlayVk}, {"hkPlayMod", s.config.hkPlayMod},
+                {"hkNextVk", s.config.hkNextVk}, {"hkNextMod", s.config.hkNextMod},
+                {"hkPrevVk", s.config.hkPrevVk}, {"hkPrevMod", s.config.hkPrevMod},
             }}
         };
         sendResponse(sock, 200, "OK", "application/json; charset=utf-8", j.dump());
@@ -339,11 +475,37 @@ void WebServer::handleClient(uintptr_t rawSock) {
         }
         sendResponse(sock, 200, "OK", "application/json; charset=utf-8", arr.dump());
     } else if (method == "GET" && path == "/api/queue") {
-        auto q = eng.getQueue();
-        auto s = eng.getSnapshot();
+        // 支持分页：?offset=0&limit=100（默认每页 100 首，与网页控制台一致）
+        int offset = atoi(queryParam(query, "offset").c_str());
+        int limit  = atoi(queryParam(query, "limit").c_str());
+        if (offset < 0) offset = 0;
+        if (limit <= 0) limit = 100;
+        if (limit > 500) limit = 500;
+
+        // 只取这一页需要的曲目：上千首的歌单不用每次请求都整队复制一遍
+        std::vector<Track> page;
+        int total = 0;
+        eng.getQueuePage(offset, limit, page, total);
+        if (offset > total) offset = total;
+
         json arr = json::array();
-        for (const auto& t : q) arr.push_back(trackToJson(t));
-        json j = {{"currentIndex", s.currentIndex}, {"tracks", arr}};
+        for (const auto& t : page) arr.push_back(trackToJson(t));
+        auto s = eng.getSnapshot();
+        json j = {{"currentIndex", s.currentIndex}, {"total", total},
+                  {"offset", offset}, {"limit", limit}, {"tracks", arr}};
+        sendResponse(sock, 200, "OK", "application/json; charset=utf-8", j.dump());
+    } else if (method == "GET" && path == "/api/cache") {
+        uint64_t a = 0, b = 0, t = 0;
+        eng.cacheUsage(a, b, t);
+        json j = {{"ok", true}, {"artBytes", a}, {"audioBytes", b}, {"totalBytes", t},
+                  {"artLimit", 100ull << 20}, {"audioLimit", 400ull << 20}};
+        sendResponse(sock, 200, "OK", "application/json; charset=utf-8", j.dump());
+    } else if (method == "POST" && path == "/api/cache/clear") {
+        uint64_t freed = eng.clearCache();
+        uint64_t a = 0, b = 0, t = 0;
+        eng.cacheUsage(a, b, t);
+        json j = {{"ok", true}, {"freedBytes", freed},
+                  {"artBytes", a}, {"audioBytes", b}, {"totalBytes", t}};
         sendResponse(sock, 200, "OK", "application/json; charset=utf-8", j.dump());
     } else if (method == "POST" && path == "/api/playlist/load") {
         try {
@@ -373,21 +535,23 @@ void WebServer::handleClient(uintptr_t rawSock) {
             auto jb = json::parse(body);
             Track t;
             t.id = jb.value("id", static_cast<int64_t>(0));
+            t.sid = jb.value("sid", std::string());
+            if (t.sid.empty() && t.id > 0) t.sid = std::to_string(t.id);
             t.title = jb.value("title", std::string());
             t.artist = jb.value("artist", std::string());
             t.album = jb.value("album", std::string());
             t.coverUrl = jb.value("coverUrl", std::string());
             t.durationMs = jb.value("durationMs", static_cast<int64_t>(0));
-            if (t.id > 0) eng.playSingleTrack(t);
+            if (!t.sid.empty()) eng.playSingleTrack(t);
             sendResponse(sock, 200, "OK", "application/json; charset=utf-8", R"({"ok":true})");
         } catch (...) {
             sendResponse(sock, 400, "Bad Request", "application/json; charset=utf-8", R"({"ok":false})");
         }
     } else if (method == "POST" && path == "/api/play") {
-        eng.play();
+        eng.playByUser();
         sendResponse(sock, 200, "OK", "application/json; charset=utf-8", R"({"ok":true})");
     } else if (method == "POST" && path == "/api/pause") {
-        eng.pause();
+        eng.pauseByUser();
         sendResponse(sock, 200, "OK", "application/json; charset=utf-8", R"({"ok":true})");
     } else if (method == "POST" && path == "/api/toggle") {
         eng.togglePlayPause();
@@ -416,9 +580,37 @@ void WebServer::handleClient(uintptr_t rawSock) {
             if (jb.contains("playMode")) c.playMode = jb["playMode"].get<int>();
             if (jb.contains("quality")) c.quality = jb["quality"].get<int>();
             if (jb.contains("padMode")) c.padMode = jb["padMode"].get<int>();
+            // 手柄呼出菜单的按钮编号：0..16，越界就夹住，免得写进 config.ini 一个非法值
+            if (jb.contains("padMenuMod")) {
+                int n = jb["padMenuMod"].get<int>();
+                c.padMenuMod = n < 0 ? 0 : (n > 16 ? 16 : n);
+            }
+            if (jb.contains("padMenuKey")) {
+                int n = jb["padMenuKey"].get<int>();
+                c.padMenuKey = n < 0 ? 0 : (n > 16 ? 16 : n);
+            }
             if (jb.contains("cardMode")) c.cardMode = jb["cardMode"].get<int>();
             if (jb.contains("cardPos")) c.cardPos = jb["cardPos"].get<int>();
             if (jb.contains("cardSize")) c.cardSize = jb["cardSize"].get<int>();
+            if (jb.contains("lyricMode")) c.lyricMode = jb["lyricMode"].get<int>();
+            if (jb.contains("lyricAlignCard")) c.lyricAlignCard = jb["lyricAlignCard"].get<int>();
+            if (jb.contains("lyricAlignPanel")) c.lyricAlignPanel = jb["lyricAlignPanel"].get<int>();
+            if (jb.contains("lyricFontSizeCard")) c.lyricFontSizeCard = jb["lyricFontSizeCard"].get<int>();
+            if (jb.contains("lyricFontSizePanel")) c.lyricFontSizePanel = jb["lyricFontSizePanel"].get<int>();
+            if (jb.contains("lyricCardPos")) c.lyricCardPos = jb["lyricCardPos"].get<int>();
+            if (jb.contains("lyricTranslate")) c.lyricTranslate = jb["lyricTranslate"].get<bool>();
+            if (jb.contains("lyricPos")) c.lyricPos = jb["lyricPos"].get<int>();
+            if (jb.contains("lyricSize")) c.lyricSize = jb["lyricSize"].get<int>();
+            if (jb.contains("hideInCutscene")) c.hideInCutscene = jb["hideInCutscene"].get<bool>();
+            if (jb.contains("hideWhenPaused")) c.hideWhenPaused = jb["hideWhenPaused"].get<bool>();
+            if (jb.contains("hkMenuVk")) c.hkMenuVk = jb["hkMenuVk"].get<int>();
+            if (jb.contains("hkMenuMod")) c.hkMenuMod = jb["hkMenuMod"].get<int>();
+            if (jb.contains("hkPlayVk")) c.hkPlayVk = jb["hkPlayVk"].get<int>();
+            if (jb.contains("hkPlayMod")) c.hkPlayMod = jb["hkPlayMod"].get<int>();
+            if (jb.contains("hkNextVk")) c.hkNextVk = jb["hkNextVk"].get<int>();
+            if (jb.contains("hkNextMod")) c.hkNextMod = jb["hkNextMod"].get<int>();
+            if (jb.contains("hkPrevVk")) c.hkPrevVk = jb["hkPrevVk"].get<int>();
+            if (jb.contains("hkPrevMod")) c.hkPrevMod = jb["hkPrevMod"].get<int>();
             eng.updateConfig(c);
             sendResponse(sock, 200, "OK", "application/json; charset=utf-8", R"({"ok":true})");
         } catch (...) {
@@ -445,8 +637,7 @@ void WebServer::handleClient(uintptr_t rawSock) {
     } else {
         sendResponse(sock, 404, "Not Found", "text/plain; charset=utf-8", "Not Found");
     }
-
-    closesocket(sock);
+    // 套接字由 worker 线程统一关闭
 }
 
 }  // namespace radio

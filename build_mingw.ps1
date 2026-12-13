@@ -26,7 +26,10 @@ $vhLib = Join-Path $outDir 'libViceHook.a'
 if ($LASTEXITCODE -ne 0) { throw "dlltool failed ($LASTEXITCODE)" }
 
 $commonSrc = @(
+    (Join-Path $proj 'src\http_client.cpp'),
+    (Join-Path $proj 'src\browser_login.cpp'),
     (Join-Path $proj 'src\netease_api.cpp'),
+    (Join-Path $proj 'src\qqmusic_api.cpp'),
     (Join-Path $proj 'src\audio_player.cpp'),
     (Join-Path $proj 'src\radio_engine.cpp'),
     (Join-Path $proj 'src\qrcodegen.cpp'),

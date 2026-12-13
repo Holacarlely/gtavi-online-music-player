@@ -60,7 +60,8 @@ int main(int argc, char** argv) {
 
     std::string url = "http://127.0.0.1:" + std::to_string(port);
     printf("============================================================\n");
-    printf("  GTA VI 网易云车载电台 · 独立网页扫码登录控制台\n");
+    printf("  GTA VI 车载电台 %s · 独立网页扫码登录控制台\n", radio::kVersionTag);
+    printf("  %s（基于上游原版 v0.1.0 修改 · 维护 %s）\n", radio::kForkLabel, radio::kMaintainer);
     printf("============================================================\n");
     printf("  网页地址: %s\n", url.c_str());
     printf("  数据目录: %s\n", eng.dataDir().c_str());

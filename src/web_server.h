@@ -16,6 +16,7 @@ public:
 private:
     WebServer() = default;
     void acceptLoop();
+    void workerLoop();
     void handleClient(uintptr_t sock);
 };
 
