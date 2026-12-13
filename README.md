@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/banner.png" alt="NetEase Radio for GTA VI" width="100%" />
+  <img src="./assets/banner.png" alt="GTA VI 在线音乐播放器 · 网易云音乐 + QQ 音乐" width="100%" />
 </p>
 
 <p align="center">
