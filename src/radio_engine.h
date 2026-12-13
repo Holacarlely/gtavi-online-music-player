@@ -9,9 +9,9 @@ namespace radio {
 // ---- 版本标识 --------------------------------------------------------------------------------------------------------
 // 上游原版为 VideoStarVox/gtavi-netease-radio v0.1.0；
 // 本分支（CYBERLEEK 改版）修复歌单解析/200 首上限，新增歌词、悬浮窗显示模式等，故单独编号并加后缀以示区分。
-inline constexpr const char* kVersion     = "0.3.5";
+inline constexpr const char* kVersion     = "0.3.6";
 inline constexpr const char* kForkTag     = "CYBERLEEK";
-inline constexpr const char* kVersionTag  = "v0.3.5-CYBERLEEK";
+inline constexpr const char* kVersionTag  = "v0.3.6-CYBERLEEK";
 inline constexpr const char* kForkLabel   = "CYBERLEEK 增强版";
 inline constexpr const char* kMaintainer  = "Carlely";
 
@@ -185,6 +185,9 @@ public:
     // dataDir: e.g. "<Larp>\mods\NetEaseRadio\" (UTF-8). Creates dir, loads cookie.txt & config.ini, starts workers.
     void start(const std::string& dataDir, bool startAudio = true);
     void stop();
+    // 热重载接管：由 worker 线程自己收尾（音频 / 网页 / 队列），不能调 stop()，
+    // 否则等于让 worker join 自己。
+    void shutdownFromWorker();
 
     std::string dataDir() const;
     std::string cacheDir() const;

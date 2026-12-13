@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include "music_provider.h"
 #include "netease_api.h"
 #include "radio_engine.h"
+#include "web_server.h"
 
 namespace radio {
 
@@ -271,6 +273,9 @@ struct EngineState {
     std::condition_variable qCv;
     std::queue<std::function<void()>> tasks;
     std::atomic<bool> running{false};
+    // 已经被新副本接管过了。置位后本副本彻底退休，start() 再来也不接手，
+    // 避免 ViceHook 万一又调一次脚本时把它重新拉起来。
+    std::atomic<bool> retired{false};
     std::atomic<uint64_t> playGen{0};
     // 平台代次：每次切换后端 +1。加载任务用它判断自己是不是已经过时，
     // 避免切换瞬间在途的旧平台结果把新会话的队列污染掉。
@@ -281,6 +286,29 @@ struct EngineState {
 EngineState& S() {
     static EngineState s;
     return s;
+}
+
+// ---------------------------------------------------------------------------
+// 热重载接管
+//
+// ViceHook 的 Insert 不是「卸载再加载」，而是把 .asi 再复制一份到新的影子目录
+// （%TEMP%\ViceHook\<pid>-N\）然后 LoadLibrary。路径变了，Windows 就当它是另一个
+// 模块 —— 旧的那份既不卸载也不释放，DllMain(DLL_PROCESS_DETACH) 永远等不到。
+// 结果：旧副本的 MFPlay 一直放着，新副本又自动播放，两首歌叠在一起；旧副本还
+// 占着网页端口，F5 菜单则因为脚本被注销而失效。
+//
+// 这里用三个命名对象解决：
+//   Local\NetEaseRadio.Instance  互斥体，只要进程里还活着一份插件它就存在
+//   Local\NetEaseRadio.Takeover  新副本 -> 旧副本：请让位
+//   Local\NetEaseRadio.Released  旧副本 -> 新副本：音频和端口都放掉了
+// 新副本启动时先握手，旧副本由 worker 线程轮询到信号后自己收尾。
+// ---------------------------------------------------------------------------
+HANDLE g_instMutex  = nullptr;
+HANDLE g_takeoverEv = nullptr;
+HANDLE g_releasedEv = nullptr;
+
+bool takeoverSignalled() {
+    return g_takeoverEv && WaitForSingleObject(g_takeoverEv, 0) == WAIT_OBJECT_0;
 }
 
 // 取一份后端实例的安全副本。
@@ -455,7 +483,24 @@ void RadioEngine::cacheUsage(uint64_t& artBytes, uint64_t& audioBytes, uint64_t&
 
 void RadioEngine::start(const std::string& dataDirIn, bool startAudio) {
     auto& st = S();
+    if (st.retired.load()) return;
     if (st.running.exchange(true)) return;
+
+    // 热重载的第二份副本：先让旧副本把音频和网页端口交出来再往下走。
+    // 只有检测到旧副本才会等待，正常启动零延迟。
+    int takeover = 0;   // 0 = 没有旧副本 · 1 = 旧副本已让位 · 2 = 旧副本没回应
+    if (!g_instMutex) {
+        g_instMutex = CreateMutexW(nullptr, FALSE, L"Local\\NetEaseRadio.Instance");
+        const bool hadOld = g_instMutex && GetLastError() == ERROR_ALREADY_EXISTS;
+        g_takeoverEv = CreateEventW(nullptr, TRUE, FALSE, L"Local\\NetEaseRadio.Takeover");
+        g_releasedEv = CreateEventW(nullptr, TRUE, FALSE, L"Local\\NetEaseRadio.Released");
+        if (hadOld && g_takeoverEv && g_releasedEv) {
+            SetEvent(g_takeoverEv);
+            takeover = (WaitForSingleObject(g_releasedEv, 3000) == WAIT_OBJECT_0) ? 1 : 2;
+            ResetEvent(g_takeoverEv);
+            ResetEvent(g_releasedEv);
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lk(st.mu);
@@ -479,6 +524,8 @@ void RadioEngine::start(const std::string& dataDirIn, bool startAudio) {
     loadConfig();
     loadCookieFile();
     log("NetEaseRadio Standalone engine started. dataDir=" + st.dataDir);
+    if (takeover == 1) log("Reload: previous instance released audio and web port, took over.");
+    else if (takeover == 2) log("Reload: previous instance did not answer within 3s, continuing anyway.");
     // 启动快照：别人发日志过来时，先看这一段就能知道版本、系统、平台与关键设置
     {
         Config cfg = getConfig();
@@ -534,18 +581,43 @@ void RadioEngine::stop() {
     log("NetEaseRadio engine stopped.");
 }
 
+void RadioEngine::shutdownFromWorker() {
+    auto& st = S();
+    st.retired.store(true);
+    st.playGen.fetch_add(1);
+    log("Reload: this instance is giving way, stopping audio and web console.");
+    if (st.useAudio) st.audio.shutdown();
+    // 必须等网页服务真的把监听套接字放掉，新副本才能重新绑回 16380
+    WebServer::instance().stop();
+    {
+        std::lock_guard<std::mutex> lk(st.qMu);
+        std::queue<std::function<void()>>().swap(st.tasks);
+    }
+    st.running.store(false);
+    if (g_releasedEv) SetEvent(g_releasedEv);
+    log("Reload: released. This copy stays inert until the game restarts.");
+    // 自己退自己：不能让 stop() 再来 join 当前线程
+    st.worker.detach();
+}
+
 void RadioEngine::workerLoop() {
     auto& st = S();
     while (true) {
         std::function<void()> fn;
         {
             std::unique_lock<std::mutex> lk(st.qMu);
-            st.qCv.wait(lk, [&]() { return !st.running.load() || !st.tasks.empty(); });
+            // 200ms 醒一次，用来检查有没有新副本要求接管
+            st.qCv.wait_for(lk, std::chrono::milliseconds(200),
+                            [&]() { return !st.running.load() || !st.tasks.empty(); });
             if (!st.running.load() && st.tasks.empty()) break;
             if (!st.tasks.empty()) {
                 fn = std::move(st.tasks.front());
                 st.tasks.pop();
             }
+        }
+        if (takeoverSignalled()) {
+            shutdownFromWorker();
+            return;
         }
         if (fn) {
             // 异常必须留下痕迹，否则崩溃前的最后线索就没了

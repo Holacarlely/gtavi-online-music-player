@@ -169,6 +169,8 @@ struct AudioPlayer::Impl {
     std::string icons[4];
     std::atomic<bool> iconsReady{false};
     bool comInited = false;
+    DWORD comTid = 0;   // CoInitializeEx 发生在哪个线程。COM 单元是每线程的，
+                        // 换线程调 CoUninitialize 会记错账，所以 shutdown 要核对。
 
     void onEvent(MFP_EVENT_HEADER* hdr) {
         if (!hdr) return;
@@ -229,6 +231,7 @@ void AudioPlayer::init(const std::wstring& cacheDir, std::function<void()> onTra
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     impl_->comInited = SUCCEEDED(hrCom);
+    impl_->comTid = impl_->comInited ? GetCurrentThreadId() : 0;
     impl_->onEnded = std::move(onTrackEnded);
 
     // Pre-generate 4 anti-aliased NetEase Red PNG icons
@@ -271,8 +274,11 @@ void AudioPlayer::shutdown() {
     impl_->playing.store(false);
     impl_->paused.store(false);
     if (impl_->comInited) {
-        CoUninitialize();
+        // 只有当初做初始化的那个线程才有资格反初始化；换线程调用只会把
+        // 别人的计数减掉，留下一个永远不会释放的单元。
+        if (impl_->comTid == GetCurrentThreadId()) CoUninitialize();
         impl_->comInited = false;
+        impl_->comTid = 0;
     }
 }
 

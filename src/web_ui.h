@@ -105,7 +105,7 @@ input[type=range]{accent-color:var(--red);width:100px}
   <div class="brand">
     <div class="logo" id="brandLogo">云</div>
     <div>
-      <h1><span id="brandTitle">GTA VI 车载电台</span><span class="ver-chip" id="verTag">v0.3.5-CYBERLEEK</span></h1>
+      <h1><span id="brandTitle">GTA VI 车载电台</span><span class="ver-chip" id="verTag">v0.3.6-CYBERLEEK</span></h1>
       <small><span class="fork-tag" id="forkTag">CYBERLEEK 增强版</span> · 维护 <span id="maintTag">Carlely</span> · 基于上游原版 v0.1.0 修改 · 独立运行（脱离 Kerosene）· 网页扫码登录并持久化保存 Cookie · 交流群 914538555「雷奥奈达州旅游指南」</small>
     </div>
   </div>
