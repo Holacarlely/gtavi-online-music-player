@@ -233,6 +233,28 @@ void WebServer::stop() {
     ws.boundPort.store(0);
 }
 
+void WebServer::releasePort() {
+    auto& ws = WS();
+    // 只关监听套接字。accept 线程用的是带 200ms 超时的 select，下一轮就会自己退出。
+    // 正在处理的连接全部打断，worker 随后自行收工。
+    // 这里刻意不调 WSACleanup、不等线程：调用方是旧副本的 worker 线程，
+    // 而新副本马上要用同一份 Winsock 重新绑定端口，把它清掉只会互相拆台。
+    ws.running.store(false);
+    {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        ws.stopWorkers = true;
+        for (SOCKET c : ws.pending) closesocket(c);
+        ws.pending.clear();
+        for (SOCKET c : ws.active) shutdown(c, SD_BOTH);
+        if (ws.listenSock != INVALID_SOCKET) {
+            closesocket(ws.listenSock);
+            ws.listenSock = INVALID_SOCKET;
+        }
+    }
+    ws.cv.notify_all();
+    ws.boundPort.store(0);
+}
+
 int WebServer::port() const {
     return WS().boundPort.load();
 }

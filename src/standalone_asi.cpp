@@ -1349,6 +1349,9 @@ std::string resolveDataDir() {
 
 void scriptMain() {
     auto& eng = radio::RadioEngine::instance();
+    // 被新副本接管过的旧实例：ViceHook 若还留着它的脚本注册，每帧都会调到这里。
+    // 直接返回，免得旧副本又画一份菜单、又抢一遍输入。
+    if (eng.isRetired()) return;
     eng.setToastCallback([](const char* utf8) { showNotification(utf8); });
     eng.start(resolveDataDir(), true);
     g_provider = eng.getConfig().provider;   // 启动时就按已保存的后端决定标题与配色
@@ -1708,6 +1711,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         g_hModule = hModule;
+
+        // 把本模块钉死在进程里，让 ViceHook 的 FreeLibrary 永远卸载不掉它。
+        //
+        // ViceHook 的 Insert 重载会卸载旧模块再加载新的。但游戏侧还留着指向旧模块
+        // 的引用（脚本回调、键盘回调等），模块一消失，那些引用迟早会跳进已经
+        // 变回 int3 填充的地址 —— 实测两次崩溃都停在游戏镜像的同一处 int3，
+        // 转储里也只看到新的一份 NetEaseRadio.asi，旧的那份已经没了。
+        //
+        // 钉住之后重载仍然「生效」：新副本照常加载、照常接管（音频和网页端口
+        // 由旧副本主动让出），只是旧副本的代码页不再被回收，也就没有悬空引用。
+        // 代价是每次重载会多留一份几十 KB 的模块映像，进程退出时一起释放。
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(hModule), &pinned);
+
         g_exiting.store(false);
         scriptRegister(hModule, scriptMain);
         keyboardHandlerRegister(onKeyboard);

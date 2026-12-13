@@ -188,6 +188,8 @@ public:
     // 热重载接管：由 worker 线程自己收尾（音频 / 网页 / 队列），不能调 stop()，
     // 否则等于让 worker join 自己。
     void shutdownFromWorker();
+    // 已被新副本接管的旧实例。脚本若再被调用，应当立刻返回，不要再画一份菜单。
+    bool isRetired() const;
 
     std::string dataDir() const;
     std::string cacheDir() const;

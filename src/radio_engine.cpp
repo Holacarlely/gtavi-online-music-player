@@ -7,6 +7,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <windows.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <atomic>
@@ -581,21 +582,30 @@ void RadioEngine::stop() {
     log("NetEaseRadio engine stopped.");
 }
 
+bool RadioEngine::isRetired() const { return S().retired.load(); }
+
 void RadioEngine::shutdownFromWorker() {
     auto& st = S();
     st.retired.store(true);
     st.playGen.fetch_add(1);
-    log("Reload: this instance is giving way, stopping audio and web console.");
-    if (st.useAudio) st.audio.shutdown();
-    // 必须等网页服务真的把监听套接字放掉，新副本才能重新绑回 16380
-    WebServer::instance().stop();
+    log("Reload: giving way to the new instance.");
+
+    // 这里刻意只做「停播」和「让端口」，不做 shutdown() / stop()。
+    // MFPlay 播放器和它的回调是在脚本线程的 COM 单元里建的，worker 线程跨线程
+    // 把它们 Release 掉，一旦和 MF 自己的回调赛跑，崩的是游戏进程（实测
+    // 0x80000003）。模块本来就永远不会被 ViceHook 卸载，留着这些对象无害。
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (st.useAudio) st.audio.stop();
+    WebServer::instance().releasePort();
+    if (SUCCEEDED(hrCom)) CoUninitialize();
+
     {
         std::lock_guard<std::mutex> lk(st.qMu);
         std::queue<std::function<void()>>().swap(st.tasks);
     }
     st.running.store(false);
     if (g_releasedEv) SetEvent(g_releasedEv);
-    log("Reload: released. This copy stays inert until the game restarts.");
+    log("Reload: released audio and web port. This copy stays inert.");
     // 自己退自己：不能让 stop() 再来 join 当前线程
     st.worker.detach();
 }
